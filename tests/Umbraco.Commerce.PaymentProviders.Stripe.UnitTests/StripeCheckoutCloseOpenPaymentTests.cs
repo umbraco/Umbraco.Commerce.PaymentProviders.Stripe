@@ -75,6 +75,66 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             http.Requests.Should().NotContain(r => r.EndsWith("/expire", StringComparison.Ordinal));
         }
 
+        // Scenario: the order's Checkout session no longer exists at Stripe
+        [Fact]
+        public async Task Given_A_Session_Stripe_Does_Not_Know_When_Closing_Then_It_Completes_Without_Error()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.NotFound);
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            Func<Task> act = () => provider.CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            await act.Should().NotThrowAsync();
+        }
+
+        [Fact]
+        public async Task Given_Stripe_Rejects_The_Request_When_Closing_Then_The_Error_Propagates()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.Unauthorized);
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            Func<Task> act = () => provider.CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            await act.Should().ThrowAsync<StripeException>();
+        }
+
+        // Scenario: a new session is started and the previous one is closed first
+        [Fact]
+        public async Task Given_The_Caller_Cancels_When_Closing_The_Previous_Session_Then_The_Cancellation_Propagates()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync();
+
+            // execution
+            Func<Task> act = () => provider.TryExpirePreviousSessionAsync(provider.CreateSessionService("sk_test_store"), SessionId, "1001", cts.Token);
+
+            // asserts
+            await act.Should().ThrowAsync<OperationCanceledException>();
+        }
+
+        [Fact]
+        public async Task Given_Stripe_Fails_When_Closing_The_Previous_Session_Then_The_Failure_Is_Swallowed()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.InternalServerError);
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            Func<Task> act = () => provider.TryExpirePreviousSessionAsync(provider.CreateSessionService("sk_test_store"), SessionId, "1001", CancellationToken.None);
+
+            // asserts
+            await act.Should().NotThrowAsync();
+        }
+
         // Scenario: the order has no Checkout session
         [Fact]
         public async Task Given_No_Session_Id_When_Closing_Then_No_Http_Call_Is_Made()
@@ -122,7 +182,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
         }
 
-        private sealed class FakeStripeHandler(string sessionStatus) : HttpMessageHandler
+        private sealed class FakeStripeHandler(string sessionStatus, HttpStatusCode respondWith = HttpStatusCode.OK) : HttpMessageHandler
         {
             private readonly ConcurrentQueue<string> _requests = new();
 
@@ -137,9 +197,11 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
                 _authorizations.Enqueue(request.Headers.Authorization?.ToString());
                 _requests.Enqueue($"{request.Method} {request.RequestUri!.AbsolutePath}");
                 var status = request.RequestUri.AbsolutePath.EndsWith("/expire", StringComparison.Ordinal) ? "expired" : sessionStatus;
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                return Task.FromResult(new HttpResponseMessage(respondWith)
                 {
-                    Content = new StringContent($"{{\"id\":\"{SessionId}\",\"object\":\"checkout.session\",\"status\":\"{status}\"}}", Encoding.UTF8, "application/json"),
+                    Content = new StringContent(respondWith != HttpStatusCode.OK
+                        ? $"{{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"message\":\"No such session\"}}}}"
+                        : $"{{\"id\":\"{SessionId}\",\"object\":\"checkout.session\",\"status\":\"{status}\"}}", Encoding.UTF8, "application/json"),
                 });
             }
         }

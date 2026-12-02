@@ -224,14 +224,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             var existingSessionId = ctx.Order.Properties["stripeSessionId"];
             if (!string.IsNullOrWhiteSpace(existingSessionId))
             {
-                try
-                {
-                    await ExpireSessionIfOpenAsync(sessionService, existingSessionId, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn(ex, "Stripe - Failed to expire previous checkout session {SessionId} for order {OrderNumber}", existingSessionId, ctx.Order.OrderNumber);
-                }
+                await TryExpirePreviousSessionAsync(sessionService, existingSessionId, ctx.Order.OrderNumber, cancellationToken).ConfigureAwait(false);
             }
 
             var session = await sessionService.CreateAsync(sessionOptions, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -258,12 +251,22 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
         // Test seam: lets tests route Stripe calls through a fake HTTP layer. Null uses Stripe's default client.
         internal global::Stripe.IHttpClient? StripeHttpClient { get; set; }
 
-        private SessionService CreateSessionService(string secretKey)
+        // A failure here must not block starting a new session, but a caller cancellation must still propagate.
+        internal async Task TryExpirePreviousSessionAsync(SessionService sessionService, string sessionId, string orderNumber, CancellationToken cancellationToken)
         {
-            ConfigureStripe(secretKey);
-            return StripeHttpClient == null
-                ? new SessionService()
-                : new SessionService(new StripeClient(secretKey, httpClient: StripeHttpClient));
+            try
+            {
+                await ExpireSessionIfOpenAsync(sessionService, sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                Logger.Warn(ex, "Stripe - Failed to expire previous checkout session {SessionId} for order {OrderNumber}", sessionId, orderNumber);
+            }
+        }
+
+        internal SessionService CreateSessionService(string secretKey)
+        {
+            return new SessionService(new StripeClient(secretKey, httpClient: StripeHttpClient));
         }
 
         private static async Task ExpireSessionIfOpenAsync(SessionService sessionService, string sessionId, CancellationToken cancellationToken)
@@ -287,7 +290,14 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
 
             var secretKey = context.Settings.TestMode ? context.Settings.TestSecretKey : context.Settings.LiveSecretKey;
 
-            await ExpireSessionIfOpenAsync(CreateSessionService(secretKey), sessionId, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await ExpireSessionIfOpenAsync(CreateSessionService(secretKey), sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                Logger.Info("Stripe checkout session {SessionId} for order {OrderNumber} was not found, nothing to close", sessionId, context.Order.OrderNumber);
+            }
         }
 
         public override async Task<CallbackResult> ProcessCallbackAsync(PaymentProviderContext<StripeCheckoutSettings> context, CancellationToken cancellationToken = default)
