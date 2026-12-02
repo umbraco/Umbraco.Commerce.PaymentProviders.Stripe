@@ -1,0 +1,147 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Reflection;
+using System.Text;
+using FluentAssertions;
+using Stripe;
+using Umbraco.Commerce.Common.Logging;
+using Umbraco.Commerce.Core.Models;
+using Umbraco.Commerce.Core.PaymentProviders;
+
+namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
+{
+    // Feature: Close the open Stripe Checkout session when a started payment is reset
+    public class StripeCheckoutCloseOpenPaymentTests
+    {
+        private const string SessionId = "cs_test_a1B2c3";
+
+        // Scenario: the order's Checkout session is still open
+        [Fact]
+        public async Task Given_An_Open_Session_When_Closing_Then_Stripe_Is_Asked_To_Expire_That_Session()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            await provider.CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            http.Requests.Should().ContainSingle(r => r == $"POST /v1/checkout/sessions/{SessionId}/expire");
+        }
+
+        [Fact]
+        public async Task Given_An_Open_Session_When_Closing_Then_The_Cancellation_Token_Reaches_The_Stripe_Call()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+            using var cts = new CancellationTokenSource();
+            await cts.CancelAsync();
+
+            // execution
+            Func<Task> act = () => provider.CloseOpenPaymentAsync(NewContext(SessionId), cts.Token);
+
+            // asserts
+            await act.Should().ThrowAsync<OperationCanceledException>();
+        }
+
+        [Fact]
+        public async Task Given_An_Open_Session_When_Closing_Then_The_Request_Uses_The_Secret_Key_From_Settings()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            await provider.CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            http.Authorizations.Should().OnlyContain(a => a == "Bearer sk_test_store");
+        }
+
+        // Scenario: the order's Checkout session is no longer open
+        [Fact]
+        public async Task Given_A_Completed_Session_When_Closing_Then_Stripe_Is_Not_Asked_To_Expire_It()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "complete");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            await provider.CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            http.Requests.Should().NotContain(r => r.EndsWith("/expire", StringComparison.Ordinal));
+        }
+
+        // Scenario: the order has no Checkout session
+        [Fact]
+        public async Task Given_No_Session_Id_When_Closing_Then_No_Http_Call_Is_Made()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open");
+            StripeCheckoutPaymentProvider provider = NewProvider(http);
+
+            // execution
+            await provider.CloseOpenPaymentAsync(NewContext(null));
+
+            // asserts
+            http.Requests.Should().BeEmpty();
+        }
+
+        private static StripeCheckoutPaymentProvider NewProvider(FakeStripeHandler http)
+        {
+            return new StripeCheckoutPaymentProvider(null!, DispatchProxy.Create<ILogger<StripeCheckoutPaymentProvider>, NoopProxy>())
+            {
+                StripeHttpClient = new SystemNetHttpClient(new HttpClient(http)),
+            };
+        }
+
+        // Core's order and context types have internal constructors, so build them by reflection.
+        private static PaymentProviderContext<StripeCheckoutSettings> NewContext(string? sessionId)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+            var state = (OrderState)Activator.CreateInstance(typeof(OrderState), flags, null, [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), true], null)!;
+            if (sessionId != null)
+            {
+                state.Properties.Add("stripeSessionId", new PropertyValue(sessionId));
+            }
+
+            var order = (OrderReadOnly)Activator.CreateInstance(typeof(OrderReadOnly), flags, null, [state], null)!;
+            var urls = Activator.CreateInstance(typeof(PaymentProviderUrlsContext), flags, null, ["", "", "", ""], null)!;
+            var baseCtx = Activator.CreateInstance(typeof(PaymentProviderContext), flags, null, [order, new Dictionary<string, string>(), urls], null)!;
+
+            return (PaymentProviderContext<StripeCheckoutSettings>)Activator.CreateInstance(
+                typeof(PaymentProviderContext<StripeCheckoutSettings>), flags, null, [baseCtx, new StripeCheckoutSettings { TestMode = true, TestSecretKey = "sk_test_store" }], null)!;
+        }
+
+        private class NoopProxy : DispatchProxy
+        {
+            protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
+        }
+
+        private sealed class FakeStripeHandler(string sessionStatus) : HttpMessageHandler
+        {
+            private readonly ConcurrentQueue<string> _requests = new();
+
+            private readonly ConcurrentQueue<string?> _authorizations = new();
+
+            public IReadOnlyCollection<string> Requests => _requests;
+
+            public IReadOnlyCollection<string?> Authorizations => _authorizations;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                _authorizations.Enqueue(request.Headers.Authorization?.ToString());
+                _requests.Enqueue($"{request.Method} {request.RequestUri!.AbsolutePath}");
+                var status = request.RequestUri.AbsolutePath.EndsWith("/expire", StringComparison.Ordinal) ? "expired" : sessionStatus;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($"{{\"id\":\"{SessionId}\",\"object\":\"checkout.session\",\"status\":\"{status}\"}}", Encoding.UTF8, "application/json"),
+                });
+            }
+        }
+    }
+}

@@ -216,7 +216,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                 }
             }
 
-            var sessionService = new SessionService();
+            var sessionService = CreateSessionService(secretKey);
 
             // If the order was modified after a previous session was created, that session still
             // carries the old order reference and would otherwise stay payable until Stripe's own
@@ -226,11 +226,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             {
                 try
                 {
-                    var existingSession = await sessionService.GetAsync(existingSessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                    if (existingSession?.Status == "open")
-                    {
-                        await sessionService.ExpireAsync(existingSessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                    }
+                    await ExpireSessionIfOpenAsync(sessionService, existingSessionId, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -257,6 +253,41 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                         }
                     "),
             };
+        }
+
+        // Test seam: lets tests route Stripe calls through a fake HTTP layer. Null uses Stripe's default client.
+        internal global::Stripe.IHttpClient? StripeHttpClient { get; set; }
+
+        private SessionService CreateSessionService(string secretKey)
+        {
+            ConfigureStripe(secretKey);
+            return StripeHttpClient == null
+                ? new SessionService()
+                : new SessionService(new StripeClient(secretKey, httpClient: StripeHttpClient));
+        }
+
+        private static async Task ExpireSessionIfOpenAsync(SessionService sessionService, string sessionId, CancellationToken cancellationToken)
+        {
+            var session = await sessionService.GetAsync(sessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (session?.Status == "open")
+            {
+                await sessionService.ExpireAsync(sessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public override async Task CloseOpenPaymentAsync(PaymentProviderContext<StripeCheckoutSettings> context, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+
+            var sessionId = context.Order.Properties["stripeSessionId"];
+            if (string.IsNullOrWhiteSpace(sessionId))
+            {
+                return;
+            }
+
+            var secretKey = context.Settings.TestMode ? context.Settings.TestSecretKey : context.Settings.LiveSecretKey;
+
+            await ExpireSessionIfOpenAsync(CreateSessionService(secretKey), sessionId, cancellationToken).ConfigureAwait(false);
         }
 
         public override async Task<CallbackResult> ProcessCallbackAsync(PaymentProviderContext<StripeCheckoutSettings> context, CancellationToken cancellationToken = default)
