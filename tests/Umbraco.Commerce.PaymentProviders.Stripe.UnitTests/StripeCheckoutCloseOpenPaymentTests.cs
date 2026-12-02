@@ -150,7 +150,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             http.Requests.Should().BeEmpty();
         }
 
-        private static StripeCheckoutPaymentProvider NewProvider(FakeStripeHandler http)
+        internal static StripeCheckoutPaymentProvider NewProvider(FakeStripeHandler http)
         {
             return new StripeCheckoutPaymentProvider(null!, DispatchProxy.Create<ILogger<StripeCheckoutPaymentProvider>, NoopProxy>())
             {
@@ -159,7 +159,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
         }
 
         // Core's order and context types have internal constructors, so build them by reflection.
-        private static PaymentProviderContext<StripeCheckoutSettings> NewContext(string? sessionId)
+        internal static PaymentProviderContext<StripeCheckoutSettings> NewContext(string? sessionId, string secretKey = "sk_test_store")
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
@@ -174,15 +174,15 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             var baseCtx = Activator.CreateInstance(typeof(PaymentProviderContext), flags, null, [order, new Dictionary<string, string>(), urls], null)!;
 
             return (PaymentProviderContext<StripeCheckoutSettings>)Activator.CreateInstance(
-                typeof(PaymentProviderContext<StripeCheckoutSettings>), flags, null, [baseCtx, new StripeCheckoutSettings { TestMode = true, TestSecretKey = "sk_test_store" }], null)!;
+                typeof(PaymentProviderContext<StripeCheckoutSettings>), flags, null, [baseCtx, new StripeCheckoutSettings { TestMode = true, TestSecretKey = secretKey }], null)!;
         }
 
-        private class NoopProxy : DispatchProxy
+        internal class NoopProxy : DispatchProxy
         {
             protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
         }
 
-        private sealed class FakeStripeHandler(string sessionStatus, HttpStatusCode respondWith = HttpStatusCode.OK) : HttpMessageHandler
+        internal sealed class FakeStripeHandler(string sessionStatus, HttpStatusCode respondWith = HttpStatusCode.OK) : HttpMessageHandler
         {
             private readonly ConcurrentQueue<string> _requests = new();
 
