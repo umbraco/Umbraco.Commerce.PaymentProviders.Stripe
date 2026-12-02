@@ -3,7 +3,15 @@ using Stripe.Checkout;
 
 namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
 {
+    // These specs read and change Stripe's process-wide settings, so nothing else may run beside them.
+    [CollectionDefinition(Name, DisableParallelization = true)]
+    public sealed class StripeGlobalSettingsCollection
+    {
+        public const string Name = "Stripe global settings";
+    }
+
     // Feature: Specs cannot reach a real Stripe host
+    [Collection(StripeGlobalSettingsCollection.Name)]
     public class NoNetworkGuardTests
     {
         // Scenario: a service is created without its own client
@@ -28,6 +36,8 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             // preparation
             var http = new StripeCheckoutCloseOpenPaymentTests.FakeStripeHandler(sessionStatus: "open");
             var provider = StripeCheckoutCloseOpenPaymentTests.NewProvider(http);
+            var previousApiKey = StripeConfiguration.ApiKey;
+            var previousClient = StripeConfiguration.StripeClient;
             StripeConfiguration.ApiKey = "sk_test_global";
 
             try
@@ -38,7 +48,8 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             }
             finally
             {
-                NoNetworkGuard.Reinstall();
+                StripeConfiguration.ApiKey = previousApiKey;
+                StripeConfiguration.StripeClient = previousClient;
             }
 
             // asserts

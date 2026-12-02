@@ -9,10 +9,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
 #pragma warning disable CA2255 // ModuleInitializer is the only way to install the guard before any spec runs
         [System.Runtime.CompilerServices.ModuleInitializer]
 #pragma warning restore CA2255
-        internal static void Install() => Reinstall();
-
-        // Stripe replaces the default client when StripeConfiguration.ApiKey is set, so specs can put the guard back.
-        internal static void Reinstall() =>
+        internal static void Install() =>
             StripeConfiguration.StripeClient = new StripeClient("sk_test_guard", httpClient: new SystemNetHttpClient(new HttpClient(new Handler())));
 
         internal sealed class BlockedException(string message) : InvalidOperationException(message);

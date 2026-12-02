@@ -177,7 +177,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
                 typeof(PaymentProviderContext<StripeCheckoutSettings>), flags, null, [baseCtx, new StripeCheckoutSettings { TestMode = true, TestSecretKey = secretKey }], null)!;
         }
 
-        internal class NoopProxy : DispatchProxy
+        private class NoopProxy : DispatchProxy
         {
             protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => null;
         }
