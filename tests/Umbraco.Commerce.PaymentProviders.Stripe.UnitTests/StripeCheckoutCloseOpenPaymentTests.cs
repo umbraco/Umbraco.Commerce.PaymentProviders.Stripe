@@ -242,6 +242,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
                 .SelectMany(e => e.Args)
                 .Select(a => a?.ToString() ?? string.Empty);
 
+            log.Entries.Where(e => e.Method != "Debug").SelectMany(e => e.Args).Should().NotContain(a => a is Exception);
             aboveDebug.Should().NotContain(text => text.Contains(SessionId, StringComparison.Ordinal));
             log.Entries.Should().Contain(e => e.Method == "Debug" && e.Args.Contains(SessionId));
         }
@@ -284,7 +285,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
                 return Task.FromResult(new HttpResponseMessage(respondWith)
                 {
                     Content = new StringContent(respondWith != HttpStatusCode.OK
-                        ? $"{{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"message\":\"No such session\"}}}}"
+                        ? $"{{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"resource_missing\",\"message\":\"No such checkout.session: '{SessionId}'\"}}}}"
                         : $"{{\"id\":\"{SessionId}\",\"object\":\"checkout.session\",\"status\":\"{status}\"}}", Encoding.UTF8, "application/json"),
                 });
             }
