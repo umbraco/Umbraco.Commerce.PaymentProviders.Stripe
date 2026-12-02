@@ -104,7 +104,57 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             await act.Should().ThrowAsync<StripeException>();
         }
 
+        // Scenario: the session id is not written above Debug
+        [Fact]
+        public async Task Given_A_Session_Stripe_Does_Not_Know_When_Closing_Then_An_Info_Entry_Names_The_Order_And_The_Session_Id_Is_Only_Logged_At_Debug()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.NotFound);
+            var (logger, log) = NewCapturingLogger();
+
+            // execution
+            await NewProvider(http, logger).CloseOpenPaymentAsync(NewContext(SessionId));
+
+            // asserts
+            log.Entries.Should().Contain(e => e.Method == "Info" && e.Args.Contains("1001"));
+            log.Entries.Should().NotContain(e => e.Method == "Warn");
+            AssertSessionIdOnlyLoggedAtDebug(log);
+        }
+
         // Scenario: a new session is started and the previous one is closed first
+        [Fact]
+        public async Task Given_A_Session_Stripe_Does_Not_Know_When_Closing_The_Previous_Session_Then_It_Is_Info_Not_A_Warning()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.NotFound);
+            var (logger, log) = NewCapturingLogger();
+            var provider = NewProvider(http, logger);
+
+            // execution
+            await provider.TryExpirePreviousSessionAsync(provider.CreateSessionService("sk_test_store"), SessionId, "1001", CancellationToken.None);
+
+            // asserts
+            log.Entries.Should().Contain(e => e.Method == "Info" && e.Args.Contains("1001"));
+            log.Entries.Should().NotContain(e => e.Method == "Warn");
+            AssertSessionIdOnlyLoggedAtDebug(log);
+        }
+
+        [Fact]
+        public async Task Given_Stripe_Fails_When_Closing_The_Previous_Session_Then_One_Warning_Names_The_Order_And_The_Session_Id_Is_Only_Logged_At_Debug()
+        {
+            // preparation
+            var http = new FakeStripeHandler(sessionStatus: "open", respondWith: HttpStatusCode.InternalServerError);
+            var (logger, log) = NewCapturingLogger();
+            var provider = NewProvider(http, logger);
+
+            // execution
+            await provider.TryExpirePreviousSessionAsync(provider.CreateSessionService("sk_test_store"), SessionId, "1001", CancellationToken.None);
+
+            // asserts
+            log.Entries.Should().ContainSingle(e => e.Method == "Warn" && e.Args.Contains("1001"));
+            AssertSessionIdOnlyLoggedAtDebug(log);
+        }
+
         [Fact]
         public async Task Given_The_Caller_Cancels_When_Closing_The_Previous_Session_Then_The_Cancellation_Propagates()
         {
@@ -150,9 +200,9 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             http.Requests.Should().BeEmpty();
         }
 
-        internal static StripeCheckoutPaymentProvider NewProvider(FakeStripeHandler http)
+        internal static StripeCheckoutPaymentProvider NewProvider(FakeStripeHandler http, ILogger<StripeCheckoutPaymentProvider>? logger = null)
         {
-            return new StripeCheckoutPaymentProvider(null!, DispatchProxy.Create<ILogger<StripeCheckoutPaymentProvider>, NoopProxy>())
+            return new StripeCheckoutPaymentProvider(null!, logger ?? DispatchProxy.Create<ILogger<StripeCheckoutPaymentProvider>, NoopProxy>())
             {
                 StripeHttpClient = new SystemNetHttpClient(new HttpClient(http)),
             };
@@ -164,6 +214,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
             var state = (OrderState)Activator.CreateInstance(typeof(OrderState), flags, null, [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), true], null)!;
+            typeof(OrderState).GetProperty(nameof(OrderState.OrderNumber))!.SetValue(state, "1001");
             if (sessionId != null)
             {
                 state.Properties.Add("stripeSessionId", new PropertyValue(sessionId));
@@ -175,6 +226,39 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe.UnitTests
 
             return (PaymentProviderContext<StripeCheckoutSettings>)Activator.CreateInstance(
                 typeof(PaymentProviderContext<StripeCheckoutSettings>), flags, null, [baseCtx, new StripeCheckoutSettings { TestMode = true, TestSecretKey = secretKey }], null)!;
+        }
+
+        private static (ILogger<StripeCheckoutPaymentProvider> Logger, CapturingLogger Entries) NewCapturingLogger()
+        {
+            var logger = DispatchProxy.Create<ILogger<StripeCheckoutPaymentProvider>, CapturingLogger>();
+            return (logger, (CapturingLogger)(object)logger);
+        }
+
+        // Every entry above Debug must be free of the session id, including in the text of any argument or exception.
+        private static void AssertSessionIdOnlyLoggedAtDebug(CapturingLogger log)
+        {
+            IEnumerable<string> aboveDebug = log.Entries
+                .Where(e => e.Method != "Debug")
+                .SelectMany(e => e.Args)
+                .Select(a => a?.ToString() ?? string.Empty);
+
+            aboveDebug.Should().NotContain(text => text.Contains(SessionId, StringComparison.Ordinal));
+            log.Entries.Should().Contain(e => e.Method == "Debug" && e.Args.Contains(SessionId));
+        }
+
+        private class CapturingLogger : DispatchProxy
+        {
+            public List<(string Method, object?[] Args)> Entries { get; } = [];
+
+            protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+            {
+                if (targetMethod!.Name != "IsEnabled")
+                {
+                    Entries.Add((targetMethod.Name, (args ?? []).SelectMany(a => a is object?[] arr ? arr : [a]).ToArray()));
+                }
+
+                return targetMethod.ReturnType == typeof(bool) ? true : null;
+            }
         }
 
         private class NoopProxy : DispatchProxy

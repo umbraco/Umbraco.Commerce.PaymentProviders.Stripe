@@ -251,6 +251,12 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
         // Test seam: lets tests route Stripe calls through a fake HTTP layer. Null uses Stripe's default client.
         internal global::Stripe.IHttpClient? StripeHttpClient { get; set; }
 
+        private void LogNothingToClose(string sessionId, string orderNumber)
+        {
+            Logger.Info("Stripe - The checkout session for order {OrderNumber} was not found, so there was nothing to close", orderNumber);
+            Logger.Debug("Stripe - The checkout session {SessionId} for order {OrderNumber} was not found", sessionId, orderNumber);
+        }
+
         // A failure here must not block starting a new session, but a caller cancellation must still propagate.
         internal async Task TryExpirePreviousSessionAsync(SessionService sessionService, string sessionId, string orderNumber, CancellationToken cancellationToken)
         {
@@ -258,9 +264,15 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             {
                 await ExpireSessionIfOpenAsync(sessionService, sessionId, cancellationToken).ConfigureAwait(false);
             }
+            catch (StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                LogNothingToClose(sessionId, orderNumber);
+            }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                Logger.Warn(ex, "Stripe - Failed to expire previous checkout session {SessionId} for order {OrderNumber}", sessionId, orderNumber);
+                // The session id is only logged at Debug, and the exception text can carry it too.
+                Logger.Warn("Stripe - Failed to expire the previous checkout session for order {OrderNumber}", orderNumber);
+                Logger.Debug("Stripe - The previous checkout session that failed to expire for order {OrderNumber} is {SessionId}: {Error}", orderNumber, sessionId, ex);
             }
         }
 
@@ -296,7 +308,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             }
             catch (StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
             {
-                Logger.Info("Stripe checkout session {SessionId} for order {OrderNumber} was not found, nothing to close", sessionId, context.Order.OrderNumber);
+                LogNothingToClose(sessionId, context.Order.OrderNumber);
             }
         }
 
