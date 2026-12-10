@@ -14,6 +14,7 @@ using Umbraco.Commerce.Core.Api;
 using Umbraco.Commerce.Core.Models;
 using Umbraco.Commerce.Core.PaymentProviders;
 using Umbraco.Commerce.Extensions;
+using Customer = Stripe.Customer;
 using CustomerService = Stripe.CustomerService;
 using RefundService = Stripe.RefundService;
 
@@ -179,14 +180,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             var sessionOptions = new SessionCreateOptions
             {
                 Customer = customer.Id,
-                PaymentMethodTypes = !string.IsNullOrWhiteSpace(ctx.Settings.PaymentMethodTypes)
-                    ? ctx.Settings.PaymentMethodTypes.Split(',')
-                        .Select(tag => tag.Trim())
-                        .Where(tag => !string.IsNullOrEmpty(tag))
-                        .ToList()
-                    : new List<string> {
-                        "card",
-                    },
+                AllowedPaymentMethodTypes = StripePaymentMethodTypes.Parse(ctx.Settings.PaymentMethodTypes),
                 LineItems = lineItems,
                 Mode = hasRecurringItems
                     ? "subscription"
@@ -222,7 +216,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                 }
             }
 
-            var sessionService = new SessionService();
+            var sessionService = CreateSessionService(secretKey);
 
             // If the order was modified after a previous session was created, that session still
             // carries the old order reference and would otherwise stay payable until Stripe's own
@@ -230,18 +224,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
             var existingSessionId = ctx.Order.Properties["stripeSessionId"];
             if (!string.IsNullOrWhiteSpace(existingSessionId))
             {
-                try
-                {
-                    var existingSession = await sessionService.GetAsync(existingSessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                    if (existingSession?.Status == "open")
-                    {
-                        await sessionService.ExpireAsync(existingSessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warn(ex, "Stripe - Failed to expire previous checkout session {SessionId} for order {OrderNumber}", existingSessionId, ctx.Order.OrderNumber);
-                }
+                await TryExpirePreviousSessionAsync(sessionService, existingSessionId, ctx.Order.OrderNumber, cancellationToken).ConfigureAwait(false);
             }
 
             var session = await sessionService.CreateAsync(sessionOptions, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -263,6 +246,70 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                         }
                     "),
             };
+        }
+
+        // Test seam: lets tests route Stripe calls through a fake HTTP layer. Null uses Stripe's default client.
+        internal global::Stripe.IHttpClient? StripeHttpClient { get; set; }
+
+        private void LogNothingToClose(string sessionId, string orderNumber)
+        {
+            Logger.Info("Stripe - The checkout session for order {OrderNumber} was not found, so there was nothing to close", orderNumber);
+            Logger.Debug("Stripe - The checkout session {SessionId} for order {OrderNumber} was not found", sessionId, orderNumber);
+        }
+
+        // A failure here must not block starting a new session, but a caller cancellation must still propagate.
+        internal async Task TryExpirePreviousSessionAsync(SessionService sessionService, string sessionId, string orderNumber, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await ExpireSessionIfOpenAsync(sessionService, sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                LogNothingToClose(sessionId, orderNumber);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                // The session id is only logged at Debug, and the exception text can carry it too.
+                Logger.Warn("Stripe - Failed to expire the previous checkout session for order {OrderNumber}", orderNumber);
+                Logger.Debug("Stripe - The previous checkout session that failed to expire for order {OrderNumber} is {SessionId}: {Error}", orderNumber, sessionId, ex);
+            }
+        }
+
+        internal SessionService CreateSessionService(string secretKey)
+        {
+            return new SessionService(new StripeClient(secretKey, httpClient: StripeHttpClient));
+        }
+
+        private static async Task ExpireSessionIfOpenAsync(SessionService sessionService, string sessionId, CancellationToken cancellationToken)
+        {
+            var session = await sessionService.GetAsync(sessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (session?.Status == "open")
+            {
+                await sessionService.ExpireAsync(sessionId, cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public override async Task CloseOpenPaymentAsync(PaymentProviderContext<StripeCheckoutSettings> context, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+
+            var sessionId = context.Order.Properties["stripeSessionId"];
+            if (string.IsNullOrWhiteSpace(sessionId))
+            {
+                return;
+            }
+
+            var secretKey = context.Settings.TestMode ? context.Settings.TestSecretKey : context.Settings.LiveSecretKey;
+
+            try
+            {
+                await ExpireSessionIfOpenAsync(CreateSessionService(secretKey), sessionId, cancellationToken).ConfigureAwait(false);
+            }
+            catch (StripeException ex) when (ex.HttpStatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                LogNothingToClose(sessionId, context.Order.OrderNumber);
+            }
         }
 
         public override async Task<CallbackResult> ProcessCallbackAsync(PaymentProviderContext<StripeCheckoutSettings> context, CancellationToken cancellationToken = default)
@@ -300,14 +347,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                 //{
                 //    Enabled = true,
                 //},
-                PaymentMethodTypes = !string.IsNullOrWhiteSpace(ctx.Settings.PaymentMethodTypes)
-                    ? ctx.Settings.PaymentMethodTypes.Split(',')
-                        .Select(tag => tag.Trim())
-                        .Where(tag => !string.IsNullOrEmpty(tag))
-                        .ToList()
-                    : new List<string> {
-                        "card",
-                    },
+                AllowedPaymentMethodTypes = StripePaymentMethodTypes.Parse(ctx.Settings.PaymentMethodTypes),
                 Metadata = metaData
             };
 
@@ -408,8 +448,7 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
                             var invoice = subscription.LatestInvoice;
-                            var defaultPayment = invoice.Payments.FirstOrDefault(x => x.IsDefault)
-                                ?? invoice.Payments.LastOrDefault();
+                            var defaultPayment = SelectDefaultPayment(invoice.Payments);
                             if (defaultPayment != null)
                             {
                                 var paymentIntentService = new PaymentIntentService();
@@ -734,6 +773,10 @@ namespace Umbraco.Commerce.PaymentProviders.Stripe
                 && !string.IsNullOrWhiteSpace(props[propAlias])
                 && (props[propAlias] == "1" || props[propAlias].Value.Equals("true", StringComparison.OrdinalIgnoreCase));
         }
+
+        // The invoice payment whose payment intent settles the order: the default one, else the latest.
+        internal static InvoicePayment SelectDefaultPayment(IEnumerable<InvoicePayment> payments)
+            => payments.FirstOrDefault(x => x.IsDefault) ?? payments.LastOrDefault();
 
         private async Task<Customer> GetOrCreateStripeCustomerAsync(PaymentProviderContext<StripeCheckoutSettings> ctx)
         {
